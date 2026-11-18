@@ -31,7 +31,7 @@ Um exemplo clássico é a **null session**: uma sessão SMB sem credenciais de u
 
 Neste artigo, vamos distinguir conexão de autorização, demonstrar comportamentos diferentes em dois controladores de domínio do laboratório GOAD e mapear quais eventos nativos do Windows registram o acesso anônimo. O ponto central é evitar uma conclusão precipitada: **acesso anônimo ao `IPC$` ou ao pipe `samr` não comprova, sozinho, enumeração de contas**.
 
-O acesso anônimo é o caso mais fácil de fechar por configuração e o mais ruidoso de monitorar: procurar `ANONYMOUS LOGON` de forma genérica é agulha no palheiro, porque o volume é alto e quase todo benigno. Por isso o papel deste texto é desmistificação, baseline e hardening, não uma regra de alerta. A detecção de maior valor vem nos episódios seguintes, enumeração autenticada e coerção com NTLM relay, onde o sinal tem forma e não só volume.
+O teste compara o acesso ao SAMR em duas situações: enumeração de contas e tentativa de troca de senha. A seção 5.4 usa o evento 5145 para identificar origens que repetem esse acesso.
 
 ## 2. O que é ANONYMOUS LOGON?
 
@@ -173,9 +173,9 @@ O resultado observado indica que, neste teste, a operação de tradução de SID
 
 Ao investigar uma conexão anônima, é preciso separar três níveis de evidência:
 
-1. **Sessão anônima estabelecida:** o Windows registrou uma sessão de rede sem identidade de usuário autenticada.
-2. **Acesso a recurso SMB/RPC:** houve acesso a um compartilhamento ou verificação de acesso a um *named pipe*.
-3. **Enumeração de identidades:** foram observadas consultas a contas, grupos ou objetos do diretório com evidência suficiente para sustentar essa interpretação.
+1\. **Sessão anônima estabelecida:** o Windows registrou uma sessão de rede sem identidade de usuário autenticada.
+2\. **Acesso a recurso SMB/RPC:** houve acesso a um compartilhamento ou verificação de acesso a um *named pipe*.
+3\. **Enumeração de identidades:** foram observadas consultas a contas, grupos ou objetos do diretório com evidência suficiente para sustentar essa interpretação.
 
 Os dois primeiros níveis não comprovam automaticamente o terceiro, e a auditoria nativa raramente fecha o terceiro.
 
@@ -202,6 +202,61 @@ Em um evento **5145**, o campo `RelativeTargetName` pode apresentar `samr`, indi
 O ponto a fixar: **`samr` no 5145 não equivale a `enumdomusers`**. O evento registra que o pipe foi acessado, não qual chamada RPC foi executada, e o `AccessMask` também não distingue enumeração ofensiva de acesso legítimo. Pela mesma razão, o pipe `netlogon` não serve como indicador isolado de enumeração: ele participa de operações normais e frequentes do domínio.
 
 É essa limitação que define o valor defensivo deste cenário. Os eventos contextualizam uma conexão anônima durante uma investigação, mas não provam enumeração. O ganho prático está em conhecer o que é normal no ambiente — quais origens falam anônimo com os controladores de domínio — e em endurecer a configuração, não em alertar sobre cada ocorrência.
+
+### 5.3. Acesso anônimo ao SAMR durante a solicitação de troca de senha
+
+No WINTERFELL, comparei os registros de duas atividades iniciadas no Kali. Na primeira, usei `enumdomusers` para listar contas do domínio. Na segunda, usei `smbpasswd` para solicitar a troca de senha da conta `lab.samr.troca`, configurada para exigir alteração no próximo logon.
+
+Nas duas atividades, o DC registrou um evento 5145 com a mesma combinação de campos: `SubjectUserSid = S-1-5-7` (ANONYMOUS LOGON), `ShareName` terminado em `\IPC$` e `RelativeTargetName = samr`.
+
+O que confirmou a enumeração no primeiro teste foi a lista de usuários e RIDs devolvida ao cliente. O 5145 registrou a etapa comum aos dois fluxos: a verificação de acesso anônimo ao pipe SAMR. A especificação do protocolo prevê chamadas anônimas para solicitar a troca de uma senha expirada mediante conhecimento da senha atual.
+
+### 5.4. Regra Sigma com limiar por origem e controlador
+
+A regra seleciona verificações de acesso anônimo ao pipe SAMR e abre um alerta quando há **três ou mais eventos em cinco minutos**, do mesmo IP para o mesmo DC. Aplique a correlação ao conjunto de controladores de domínio do inventário. A coleta precisa incluir o evento 5145 de Detailed File Share e preservar os campos usados no agrupamento.
+
+```yaml
+
+title: Possible Anonymous SAMR Enumeration
+name: anonymous_samr_pipe_access
+id: 0541b753-10d7-4c62-9dcb-b435a44fc685
+status: test
+description: >
+    Detects anonymous access to the SAMR named pipe
+    through IPC$, potentially indicating account
+    or domain enumeration activities.
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 5145
+        SubjectUserName: 'ANONYMOUS LOGON'
+        ShareName: '\\\\\*\\IPC$'
+        RelativeTargetName: 'samr'
+    condition: selection
+
+---
+title: Possible Anonymous SAMR Enumeration - Threshold
+id: e036517a-e33b-4d36-a656-190a519f2875
+status: test
+correlation:
+    type: event_count
+    rules:
+        - anonymous_samr_pipe_access
+    group-by:
+        - IpAddress
+        - Computer
+    timespan: 5m
+    condition:
+        gte: 3
+falsepositives:
+    - Legitimate anonymous SAMR access.
+    - Password management operations.
+level: medium
+```
+
+**Como interpretar o limiar.** Três eventos representam três verificações de acesso registradas. Uma única conexão pode produzir vários registros, e uma enumeração pode ocorrer após uma única abertura do pipe. Portanto, o limiar pode deixar passar uma enumeração isolada. O valor 3 é um ponto de partida sugerido;. Os testes não mediram uma frequência que separe as duas atividades. Antes de ativar o alerta, conte os eventos por IP e DC no histórico. Faça correlação com o EventID 4624 pra validar a origem.
 
 ## 6. Hardening: políticas a revisar
 
@@ -245,7 +300,7 @@ No GOAD, os testes demonstraram essa diferença: o `kingslanding` negou a enumer
 
 Para o defensor, a principal lição é distinguir **sessão estabelecida**, **acesso a interfaces RPC** e **enumeração efetivamente evidenciada**. Os eventos 4624, 5140 e 5145 são úteis para contextualizar conexões anônimas, mas não revelam, isoladamente, quais métodos SAMR foram executados.
 
-Como peça da série, este episódio cumpre o papel de base: entender o anônimo, perfilar o que é normal e endurecer o que precisa. Detecção que se sustenta como alerta aparece nos episódios de enumeração autenticada e de coerção com relay, onde é possível evidência, não apenas volume.
+Para o SOC, a regra identifica origens que solicitam acesso anônimo ao SAMR repetidamente. O exemplo da troca de senha mostra por que a triagem precisa considerar qual aplicação iniciou a conexão e o que aquela origem costuma fazer no domínio.
 
 ## 9. Referências
 
@@ -259,9 +314,10 @@ Como peça da série, este episódio cumpre o papel de base: entender o anônimo
 - [Event 5145: A network share object was checked to see whether client can be granted desired access](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-5145) — Microsoft Learn: verificação de acesso a arquivos e named pipes (exige Detailed File Share).
 - [Event 4661: A handle to an object was requested](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-4661) — Microsoft Learn: solicitação de acesso a objetos, incluindo objetos SAM quando auditado.
 - [Audit use of NTLMv1 on a domain controller](https://learn.microsoft.com/en-us/troubleshoot/windows-server/windows-security/audit-domain-controller-ntlmv1) — Microsoft Learn: origens benignas de logon anônimo e por que ignorar o "NTLM V1" nesses eventos.
+- [[MS-SAMR]: Change Password Pattern](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-samr/41d7ca60-909f-4d0d-b85a-c9a35b5f2aaa) — Microsoft Learn: troca de senha expirada gera logon anônimo.
 - [GOAD — Game of Active Directory](https://github.com/Orange-Cyberdefense/GOAD) — Orange Cyberdefense: laboratório de AD vulnerável usado na demonstração.
 
 {{< bs/alert warning >}}
 {{< bs/alert-heading "Encontrou algum erro? Quer sugerir alguma mudança ou acrescentar algo?" >}}
-Por favor, entre em contato comigo pelo meu <a href="https://www.linkedin.com/in/sandsoncosta">LinkedIn</a>.<br>Vou ficar muito contente em receber um feedback seu.
+Por favor, entre em contato comigo pelo meu \<a href="https://www\.linkedin.com/in/sandsoncosta">LinkedIn\</a>.\<br>Vou ficar muito contente em receber um feedback seu.
 {{< /bs/alert >}}
